@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+from orchestrator import confirmation
 from orchestrator.session import SessionState
 
 
@@ -72,6 +73,12 @@ class StateMachine:
         return self.decisions[template_id]
 
     def submit(self, session: SessionState, raw_value: str) -> None:
+        """Validate raw_value for the pending field and stage it for confirmation.
+
+        Never writes to session.collected — see confirm(). A validation failure that
+        the field marks on_validation_fail (e.g. out-of-range age) still exits
+        immediately here, before any candidate exists, matching Phase 1 behaviour.
+        """
         if session.status != "collecting":
             raise RuntimeError(f"cannot submit input while status is {session.status!r}")
         if session.pending_field is None:
@@ -80,7 +87,7 @@ class StateMachine:
         spec = self._field_by_name[session.pending_field]
         value = self._parse(spec, raw_value)
 
-        violation = self._check_policy(spec, value)
+        violation = self._check_value(spec, value)
         if violation is not None:
             if spec.on_validation_fail:
                 session.status = "exited"
@@ -89,16 +96,50 @@ class StateMachine:
                 return
             raise InputError(violation)
 
-        session.collected[spec.name] = value
+        confirmation.propose(session, field_name=spec.name, raw_value=raw_value, extracted_value=value)
+
+    def confirm(self, session: SessionState, value: Any = None) -> None:
+        """Commit the pending candidate — value if the user edited it in the
+        confirmation card, otherwise the originally extracted value — and advance
+        the flow. This is the only path by which a field can reach collected.
+
+        The (possibly edited) value is re-validated here: an edit can turn a
+        previously-valid answer into an invalid or out-of-policy one.
+        """
+        if session.status != "awaiting_confirmation" or session.pending_candidate is None:
+            raise RuntimeError("no candidate awaiting confirmation")
+
+        candidate = session.pending_candidate
+        final_value = candidate.extracted_value if value is None else value
+        spec = self._field_by_name[candidate.field_name]
+
+        violation = self._check_value(spec, final_value)
+        if violation is not None:
+            if spec.on_validation_fail:
+                confirmation.discard(session)
+                session.status = "exited"
+                session.exit_reason = spec.on_validation_fail
+                session.pending_field = None
+                return
+            raise InputError(violation)
+
+        confirmation.commit(session, final_value)
         session.turn_index += 1
-        session.pending_field = self._next_field(spec, value)
+        session.pending_field = self._next_field(spec, final_value)
         if session.pending_field is None:
             # All fields collected — hand off to the scoring pipeline (features ->
             # model service -> decision). "complete" is reserved for once a Decision
             # actually exists; the state machine itself never renders a decision.
             session.status = "scoring"
+        else:
+            session.status = "collecting"
+
+    def redo(self, session: SessionState) -> None:
+        confirmation.discard(session)
 
     def _parse(self, spec: FieldSpec, raw: str) -> Any:
+        """Type conversion only. Constraint checking (range, allowed values, pattern)
+        lives in _check_value() so it can also re-run on edited confirmation values."""
         raw = raw.strip()
         if not raw:
             raise InputError("This field can't be empty.")
@@ -116,20 +157,17 @@ class StateMachine:
                 raise InputError("Please enter a number.") from None
 
         if spec.type == "categorical":
-            value = raw.upper()
-            if spec.allowed and value not in spec.allowed:
-                raise InputError(f"Please choose one of: {', '.join(spec.allowed)}.")
-            return value
+            return raw.upper()
 
         if spec.type == "string":
-            pattern = spec.validation.get("pattern")
-            if pattern and not re.fullmatch(pattern, raw):
-                raise InputError(f"That doesn't match the expected format ({pattern}).")
             return raw
 
         raise ValueError(f"unknown field type {spec.type!r} for field {spec.name!r}")
 
-    def _check_policy(self, spec: FieldSpec, value: Any) -> str | None:
+    def _check_value(self, spec: FieldSpec, value: Any) -> str | None:
+        """Constraint checks on an already-typed value. Shared by submit() (after
+        parsing raw text) and confirm() (after a possible edit), so an edit can't
+        smuggle an out-of-policy value past validation."""
         if spec.type in ("integer", "numeric"):
             lo = spec.validation.get("min")
             hi = spec.validation.get("max")
@@ -137,6 +175,13 @@ class StateMachine:
                 return f"Value must be at least {lo}."
             if hi is not None and value > hi:
                 return f"Value must be at most {hi}."
+        elif spec.type == "categorical":
+            if spec.allowed and value not in spec.allowed:
+                return f"Please choose one of: {', '.join(spec.allowed)}."
+        elif spec.type == "string":
+            pattern = spec.validation.get("pattern")
+            if pattern and not re.fullmatch(pattern, str(value)):
+                return f"That doesn't match the expected format ({pattern})."
         return None
 
     def _next_field(self, spec: FieldSpec, value: Any) -> str | None:

@@ -14,10 +14,14 @@ def sm() -> StateMachine:
 
 
 def run_flow(sm: StateMachine, answers: dict[str, str]):
+    """Drive the flow end to end, confirming each answer as-is (no edits)."""
     session = new_session(session_id="test-session")
     sm.start(session)
-    while session.status == "collecting":
-        sm.submit(session, answers[session.pending_field])
+    while session.status in ("collecting", "awaiting_confirmation"):
+        if session.status == "collecting":
+            sm.submit(session, answers[session.pending_field])
+        else:
+            sm.confirm(session)
     return session
 
 
@@ -70,13 +74,17 @@ def test_student_employment_branches_past_salary_question(sm: StateMachine):
     sm.start(session)
 
     sm.submit(session, "20")  # var3_age
+    sm.confirm(session)
     sm.submit(session, "STU")  # var2_employment_type -> branches to var4_pincode
+    sm.confirm(session)
 
     assert session.pending_field == "var4_pincode"
     assert "var10_net_salary" not in session.collected
 
     sm.submit(session, "560001")
+    sm.confirm(session)
     sm.submit(session, "JUPITER")
+    sm.confirm(session)
 
     assert session.status == "scoring"
     assert "var10_net_salary" not in session.collected
@@ -98,10 +106,12 @@ def test_invalid_categorical_choice_is_rejected(sm: StateMachine):
     session = new_session(session_id="test-session")
     sm.start(session)
     sm.submit(session, "25")
+    sm.confirm(session)
 
     with pytest.raises(InputError):
         sm.submit(session, "RETIRED")
 
+    assert session.status == "collecting"
     assert session.pending_field == "var2_employment_type"
 
 
@@ -139,9 +149,11 @@ completion:
     sm.start(session)
 
     sm.submit(session, "25")
+    sm.confirm(session)
     assert session.pending_field == "var99_new_field"
     assert sm.current_question(session) == "A brand new question with no code changes."
 
     sm.submit(session, "hello")
+    sm.confirm(session)
     assert session.status == "scoring"
     assert session.collected["var99_new_field"] == "hello"

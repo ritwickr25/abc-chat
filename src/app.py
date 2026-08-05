@@ -41,6 +41,20 @@ def render_input(spec, key: str) -> str:
     return st.text_input("Your answer", key=key)
 
 
+def render_confirmation_value(spec, candidate, key):
+    """Editable, correctly-typed widget for the confirmation card, pre-filled with
+    the candidate's extracted value. Whatever this returns is what gets committed —
+    editing it is exactly how a user overrides the extracted value."""
+    if spec.type == "categorical":
+        index = spec.allowed.index(candidate.extracted_value) if candidate.extracted_value in spec.allowed else 0
+        return st.selectbox("Edit if needed", options=spec.allowed, index=index, key=key)
+    if spec.type == "integer":
+        return st.number_input("Edit if needed", value=int(candidate.extracted_value), step=1, key=key)
+    if spec.type == "numeric":
+        return st.number_input("Edit if needed", value=float(candidate.extracted_value), key=key)
+    return st.text_input("Edit if needed", value=str(candidate.extracted_value), key=key)
+
+
 def main() -> None:
     st.set_page_config(page_title="ABC Credit — Loan Application")
     st.title("ABC Credit — Loan Application")
@@ -72,6 +86,34 @@ def main() -> None:
             except InputError as exc:
                 st.session_state.error = str(exc)
             st.rerun()
+
+    elif session.status == "awaiting_confirmation":
+        candidate = session.pending_candidate
+        spec = sm.field_spec(candidate.field_name)
+
+        st.write(sm.current_question(session))
+        st.caption(f"You entered: {candidate.raw_transcript}")
+
+        if st.session_state.error:
+            st.error(st.session_state.error)
+
+        edit_key = f"confirm_{session.turn_index}_{candidate.field_name}"
+        edited_value = render_confirmation_value(spec, candidate, edit_key)
+
+        confirm_col, redo_col = st.columns(2)
+        with confirm_col:
+            if st.button("Confirm", key=f"confirm_btn_{session.turn_index}"):
+                try:
+                    sm.confirm(session, edited_value)
+                    st.session_state.error = None
+                except InputError as exc:
+                    st.session_state.error = str(exc)
+                st.rerun()
+        with redo_col:
+            if st.button("Redo", key=f"redo_btn_{session.turn_index}"):
+                sm.redo(session)
+                st.session_state.error = None
+                st.rerun()
 
     elif session.status == "exited":
         st.warning(sm.exit_message(session))
