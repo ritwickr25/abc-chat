@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from orchestrator.session import SessionState
+
+
+class InputError(Exception):
+    """Raised when submitted input can't be accepted for the pending field.
+
+    The caller should re-render the same question with this message — it never advances
+    turn_index or mutates SessionState.collected.
+    """
+
+
+@dataclass
+class FieldSpec:
+    name: str
+    prompt_template: str
+    type: str
+    validation: dict[str, Any] = field(default_factory=dict)
+    on_validation_fail: str | None = None
+    pii: bool = False
+    voice_enabled: bool = True
+    allowed: list[str] | None = None
+    branches: list[dict[str, Any]] = field(default_factory=list)
+
+
+class StateMachine:
+    """Drives the question flow defined in config/flow.yaml.
+
+    Field order, branching, and validation rules all come from config — adding or
+    reordering a field is a config-only change (Phase 1 acceptance criterion).
+    """
+
+    def __init__(self, flow_path: str | Path, templates_path: str | Path):
+        flow = yaml.safe_load(Path(flow_path).read_text())
+        self.fields: list[FieldSpec] = [FieldSpec(**f) for f in flow["fields"]]
+        self._field_by_name = {f.name: f for f in self.fields}
+
+        templates = yaml.safe_load(Path(templates_path).read_text())
+        self.questions: dict[str, str] = templates["questions"]
+        self.exits: dict[str, str] = templates["exits"]
+        self.completion: dict[str, str] = templates["completion"]
+
+    def start(self, session: SessionState) -> None:
+        if session.status == "collecting" and session.pending_field is None and not session.collected:
+            session.pending_field = self.fields[0].name
+
+    def field_spec(self, name: str) -> FieldSpec:
+        return self._field_by_name[name]
+
+    def current_question(self, session: SessionState) -> str | None:
+        if session.pending_field is None:
+            return None
+        spec = self._field_by_name[session.pending_field]
+        return self.questions[spec.prompt_template]
+
+    def exit_message(self, session: SessionState) -> str:
+        return self.exits[session.exit_reason]
+
+    def completion_message(self) -> str:
+        return self.completion["collected"]
+
+    def submit(self, session: SessionState, raw_value: str) -> None:
+        if session.status != "collecting":
+            raise RuntimeError(f"cannot submit input while status is {session.status!r}")
+        if session.pending_field is None:
+            raise RuntimeError("no pending field to submit")
+
+        spec = self._field_by_name[session.pending_field]
+        value = self._parse(spec, raw_value)
+
+        violation = self._check_policy(spec, value)
+        if violation is not None:
+            if spec.on_validation_fail:
+                session.status = "exited"
+                session.exit_reason = spec.on_validation_fail
+                session.pending_field = None
+                return
+            raise InputError(violation)
+
+        session.collected[spec.name] = value
+        session.turn_index += 1
+        session.pending_field = self._next_field(spec, value)
+        if session.pending_field is None:
+            session.status = "complete"
+
+    def _parse(self, spec: FieldSpec, raw: str) -> Any:
+        raw = raw.strip()
+        if not raw:
+            raise InputError("This field can't be empty.")
+
+        if spec.type == "integer":
+            try:
+                return int(raw)
+            except ValueError:
+                raise InputError("Please enter a whole number.") from None
+
+        if spec.type == "numeric":
+            try:
+                return float(raw)
+            except ValueError:
+                raise InputError("Please enter a number.") from None
+
+        if spec.type == "categorical":
+            value = raw.upper()
+            if spec.allowed and value not in spec.allowed:
+                raise InputError(f"Please choose one of: {', '.join(spec.allowed)}.")
+            return value
+
+        if spec.type == "string":
+            pattern = spec.validation.get("pattern")
+            if pattern and not re.fullmatch(pattern, raw):
+                raise InputError(f"That doesn't match the expected format ({pattern}).")
+            return raw
+
+        raise ValueError(f"unknown field type {spec.type!r} for field {spec.name!r}")
+
+    def _check_policy(self, spec: FieldSpec, value: Any) -> str | None:
+        if spec.type in ("integer", "numeric"):
+            lo = spec.validation.get("min")
+            hi = spec.validation.get("max")
+            if lo is not None and value < lo:
+                return f"Value must be at least {lo}."
+            if hi is not None and value > hi:
+                return f"Value must be at most {hi}."
+        return None
+
+    def _next_field(self, spec: FieldSpec, value: Any) -> str | None:
+        for branch in spec.branches:
+            condition = branch["if"]
+            if "equals" in condition and value == condition["equals"]:
+                return branch["goto"]
+
+        idx = self.fields.index(spec)
+        if idx + 1 < len(self.fields):
+            return self.fields[idx + 1].name
+        return None

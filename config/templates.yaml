@@ -1,0 +1,15 @@
+# Pre-written question and outcome copy. Referenced by prompt_template / on_validation_fail
+# keys in flow.yaml. The LLM never authors this text (BUILD_SPEC.md rule #4).
+
+questions:
+  ask_age: "What is your age?"
+  ask_employment: "What is your employment type? (SAL, SEP, STU, AGR, PEN, NONEARNMEM, NREGI, NPP)"
+  ask_salary: "What is your monthly net salary, in rupees?"
+  ask_pincode: "What is your 6-digit pincode?"
+  ask_vehicle_make: "What is the make of the vehicle you're financing? (NTORQ, RAIDER, RONIN, APACHE, ZEST, JUPITER, RADEON, SPORT)"
+
+exits:
+  exit_ineligible: "Thanks for your interest — based on your answers, you're outside our eligible range for this product right now."
+
+completion:
+  collected: "Thanks — we've got everything we need."

@@ -1,0 +1,46 @@
+# Question flow definition. This is data, not code — adding or reordering a field here
+# changes the conversation with zero changes to src/orchestrator.
+#
+# Phase 1 uses 5 placeholder fields standing in for the real model team's field list
+# (BUILD_SPEC.md §14, dependency #1, still pending). Field names/types will be swapped
+# in Phase 8 once that list is confirmed.
+
+fields:
+  - name: var3_age
+    prompt_template: ask_age
+    type: integer
+    validation: {min: 18, max: 60}
+    on_validation_fail: exit_ineligible
+    pii: false
+    voice_enabled: true
+
+  - name: var2_employment_type
+    prompt_template: ask_employment
+    type: categorical
+    allowed: [SAL, SEP, STU, AGR, PEN, NONEARNMEM, NREGI, NPP]
+    pii: false
+    voice_enabled: true
+    branches:
+      - if: {equals: STU}
+        goto: var4_pincode   # students skip the salary question
+
+  - name: var10_net_salary
+    prompt_template: ask_salary
+    type: numeric
+    validation: {min: 0, max: 10000000}
+    pii: true
+    voice_enabled: true
+
+  - name: var4_pincode
+    prompt_template: ask_pincode
+    type: string
+    validation: {pattern: '^[0-9]{6}$'}
+    pii: true
+    voice_enabled: false   # 6-digit strings are unreliable via STT; type only
+
+  - name: var12_vehicle_make
+    prompt_template: ask_vehicle_make
+    type: categorical
+    allowed: [NTORQ, RAIDER, RONIN, APACHE, ZEST, JUPITER, RADEON, SPORT]
+    pii: false
+    voice_enabled: true
