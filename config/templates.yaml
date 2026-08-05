@@ -10,6 +10,11 @@ questions:
 
 exits:
   exit_ineligible: "Thanks for your interest — based on your answers, you're outside our eligible range for this product right now."
+  model_unavailable: "We can't process your application right now. Please try again shortly."
 
 completion:
   collected: "Thanks — we've got everything we need."
+
+decisions:
+  decision_approved: "Congratulations — based on your application, you've been approved."
+  decision_declined: "Thanks for applying — we're not able to approve this application right now."

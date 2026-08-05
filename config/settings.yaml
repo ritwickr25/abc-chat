@@ -1,0 +1,9 @@
+# Decision threshold and model service connection. Loaded once at app startup —
+# changing this file requires an app restart to take effect (same as flow.yaml).
+
+decision:
+  threshold: 0.5
+
+model_service:
+  base_url: "http://127.0.0.1:8000"
+  timeout_seconds: 5

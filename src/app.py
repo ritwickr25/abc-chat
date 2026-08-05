@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -8,6 +9,9 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from decision.client import ModelServiceUnavailable, ModelValidationError, get_score
+from decision.rules import decide, load_settings
+from features.assembler import assemble_features
 from orchestrator.session import new_session
 from orchestrator.state_machine import InputError, StateMachine
 
@@ -17,6 +21,11 @@ CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 @st.cache_resource
 def get_state_machine() -> StateMachine:
     return StateMachine(CONFIG_DIR / "flow.yaml", CONFIG_DIR / "templates.yaml")
+
+
+@st.cache_resource
+def get_settings() -> dict:
+    return load_settings(CONFIG_DIR / "settings.yaml")
 
 
 def render_input(spec, key: str) -> str:
@@ -68,8 +77,41 @@ def main() -> None:
         st.warning(sm.exit_message(session))
         st.caption(f"Exit reason: {session.exit_reason}")
 
+    elif session.status == "scoring":
+        settings = get_settings()
+        model_cfg = settings["model_service"]
+        with st.spinner("Scoring your application…"):
+            features = assemble_features(session)
+            start = time.perf_counter()
+            try:
+                result = get_score(
+                    model_cfg["base_url"],
+                    session.session_id,
+                    features,
+                    timeout=model_cfg.get("timeout_seconds", 5),
+                )
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                st.session_state.decision = decide(
+                    probability=result.probability,
+                    threshold=settings["decision"]["threshold"],
+                    model_version=result.model_version,
+                    latency_ms=latency_ms,
+                )
+                session.status = "complete"
+            except (ModelValidationError, ModelServiceUnavailable):
+                # Fail closed — never guess a decision (BUILD_SPEC.md §4.4).
+                session.status = "exited"
+                session.exit_reason = "model_unavailable"
+        st.rerun()
+
     elif session.status == "complete":
-        st.success(sm.completion_message())
+        decision = st.session_state.decision
+        message = sm.decision_message(decision.template_id)
+        if decision.label == "APPROVED":
+            st.success(message)
+        else:
+            st.info(message)
+        st.caption(f"Decision: {decision.label}")
         st.json(session.collected)
         print(session.collected, flush=True)  # noqa: T201 -- Phase 1 acceptance criterion
 

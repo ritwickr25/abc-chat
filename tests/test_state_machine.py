@@ -33,7 +33,7 @@ def test_happy_path_completes_and_collects_all_fields(sm: StateMachine):
         },
     )
 
-    assert session.status == "complete"
+    assert session.status == "scoring"
     assert session.collected == {
         "var3_age": 25,
         "var2_employment_type": "SAL",
@@ -78,7 +78,7 @@ def test_student_employment_branches_past_salary_question(sm: StateMachine):
     sm.submit(session, "560001")
     sm.submit(session, "JUPITER")
 
-    assert session.status == "complete"
+    assert session.status == "scoring"
     assert "var10_net_salary" not in session.collected
 
 
@@ -143,5 +143,5 @@ completion:
     assert sm.current_question(session) == "A brand new question with no code changes."
 
     sm.submit(session, "hello")
-    assert session.status == "complete"
+    assert session.status == "scoring"
     assert session.collected["var99_new_field"] == "hello"

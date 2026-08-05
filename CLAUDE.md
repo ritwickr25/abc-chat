@@ -36,4 +36,5 @@ Read BUILD_SPEC.md before making changes. It is the source of truth.
 ## Current status
 
 - Phase 1 (skeleton flow, text only, no LLM, no model) — complete
-- Phase 2 onward — not started
+- Phase 2 (dummy model wired end to end) — complete
+- Phase 3 onward — not started

@@ -47,6 +47,7 @@ class StateMachine:
         self.questions: dict[str, str] = templates["questions"]
         self.exits: dict[str, str] = templates["exits"]
         self.completion: dict[str, str] = templates["completion"]
+        self.decisions: dict[str, str] = templates.get("decisions", {})
 
     def start(self, session: SessionState) -> None:
         if session.status == "collecting" and session.pending_field is None and not session.collected:
@@ -66,6 +67,9 @@ class StateMachine:
 
     def completion_message(self) -> str:
         return self.completion["collected"]
+
+    def decision_message(self, template_id: str) -> str:
+        return self.decisions[template_id]
 
     def submit(self, session: SessionState, raw_value: str) -> None:
         if session.status != "collecting":
@@ -89,7 +93,10 @@ class StateMachine:
         session.turn_index += 1
         session.pending_field = self._next_field(spec, value)
         if session.pending_field is None:
-            session.status = "complete"
+            # All fields collected — hand off to the scoring pipeline (features ->
+            # model service -> decision). "complete" is reserved for once a Decision
+            # actually exists; the state machine itself never renders a decision.
+            session.status = "scoring"
 
     def _parse(self, spec: FieldSpec, raw: str) -> Any:
         raw = raw.strip()

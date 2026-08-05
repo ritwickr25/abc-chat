@@ -3,19 +3,22 @@
 Every dependency added to this project must appear here with its license, checked
 against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 
-## In use (Phase 1)
+## In use (Phase 1-2)
 
 | Component | License | Purpose |
 |---|---|---|
 | [Streamlit](https://github.com/streamlit/streamlit) | Apache 2.0 | UI entrypoint (`src/app.py`) |
-| [PyYAML](https://github.com/yaml/pyyaml) | MIT | Loads `config/flow.yaml`, `config/templates.yaml` |
+| [PyYAML](https://github.com/yaml/pyyaml) | MIT | Loads `config/flow.yaml`, `config/templates.yaml`, `config/settings.yaml` |
 | [pytest](https://github.com/pytest-dev/pytest) | MIT | Test runner |
+| [FastAPI](https://github.com/tiangolo/fastapi) | MIT | `stubs/dummy_model_api.py` |
+| [Pydantic](https://github.com/pydantic/pydantic) | MIT | Request/response schema for the dummy model API |
+| [Uvicorn](https://github.com/encode/uvicorn) | BSD-3-Clause | ASGI server for FastAPI (dev/test only, plus Streamlit's own server) |
+| [Requests](https://github.com/psf/requests) | Apache 2.0 | `src/decision/client.py` calls the model service |
 
 ## Reserved for later phases (per BUILD_SPEC.md §12, not yet added)
 
 | Component | License | Phase |
 |---|---|---|
-| FastAPI / Pydantic | MIT | Phase 2 |
 | faster-whisper / CTranslate2 | MIT | Phase 5 |
 | Silero VAD | MIT | Phase 5 |
 | rapidfuzz | MIT | Phase 4/5 |
