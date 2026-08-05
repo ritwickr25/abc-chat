@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from decision.client import ModelServiceUnavailable, ModelValidationError, get_score
 from decision.rules import decide, load_settings
 from features.assembler import assemble_features
+from llm.extraction import extract_numeric
+from llm.phrasing import clarify
 from orchestrator.session import new_session
 from orchestrator.state_machine import InputError, StateMachine
 
@@ -55,6 +57,39 @@ def render_confirmation_value(spec, candidate, key):
     return st.text_input("Edit if needed", value=str(candidate.extracted_value), key=key)
 
 
+def handle_submit(sm: StateMachine, session, spec, raw_value: str) -> None:
+    """Runs on the collecting step's Submit click. Numeric fields flagged for
+    extraction get resolved via the deterministic parser first, the LLM only as a
+    fallback, capped at two attempts before forcing the raw typed value straight
+    through — no third LLM call (BUILD_SPEC.md §7 Phase 4 acceptance criteria).
+    """
+    uses_extraction = spec.type in ("integer", "numeric") and (spec.numeric_parser or spec.llm_extraction)
+
+    resolved_value = raw_value
+    if uses_extraction:
+        attempts = st.session_state.extraction_attempts.get(spec.name, 0)
+        if attempts < 2:
+            description = spec.field_description or spec.name
+            outcome = extract_numeric(raw_value, description, use_llm=spec.llm_extraction)
+            if outcome.value is None or outcome.needs_clarification:
+                st.session_state.extraction_attempts[spec.name] = attempts + 1
+                st.session_state.error = clarify(description, raw_value)
+                return
+            # extract_numeric always yields a float ("twenty five" -> 25.0); an
+            # integer field's strict int(raw) parse rejects "25.0", so format
+            # per the field's own type rather than str()-ing the float directly.
+            resolved_value = str(int(outcome.value)) if spec.type == "integer" else str(outcome.value)
+        # else: two prior attempts exhausted — fall through with the raw typed value,
+        # no further extraction/LLM call (the plain widget becomes the fallback).
+
+    try:
+        sm.submit(session, resolved_value, raw_transcript=raw_value)
+        st.session_state.extraction_attempts[spec.name] = 0
+        st.session_state.error = None
+    except InputError as exc:
+        st.session_state.error = str(exc)
+
+
 def main() -> None:
     st.set_page_config(page_title="ABC Credit — Loan Application")
     st.title("ABC Credit — Loan Application")
@@ -66,6 +101,8 @@ def main() -> None:
         sm.start(st.session_state.session)
     if "error" not in st.session_state:
         st.session_state.error = None
+    if "extraction_attempts" not in st.session_state:
+        st.session_state.extraction_attempts = {}
 
     session = st.session_state.session
 
@@ -80,11 +117,7 @@ def main() -> None:
         raw_value = render_input(spec, widget_key)
 
         if st.button("Submit", key=f"submit_{session.turn_index}"):
-            try:
-                sm.submit(session, raw_value)
-                st.session_state.error = None
-            except InputError as exc:
-                st.session_state.error = str(exc)
+            handle_submit(sm, session, spec, raw_value)
             st.rerun()
 
     elif session.status == "awaiting_confirmation":

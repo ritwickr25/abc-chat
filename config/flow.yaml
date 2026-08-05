@@ -13,6 +13,9 @@ fields:
     on_validation_fail: exit_ineligible
     pii: false
     voice_enabled: true
+    numeric_parser: true         # deterministic parse before LLM
+    llm_extraction: false        # ambiguous age replies just ask again, no LLM call
+    field_description: "age in years"
 
   - name: var2_employment_type
     prompt_template: ask_employment
@@ -30,6 +33,9 @@ fields:
     validation: {min: 0, max: 10000000}
     pii: true
     voice_enabled: true
+    numeric_parser: true
+    llm_extraction: true         # falls back to the LLM when the parser can't resolve it
+    field_description: "monthly net salary in rupees"
 
   - name: var4_pincode
     prompt_template: ask_pincode

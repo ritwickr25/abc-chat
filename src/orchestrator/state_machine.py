@@ -30,6 +30,9 @@ class FieldSpec:
     voice_enabled: bool = True
     allowed: list[str] | None = None
     branches: list[dict[str, Any]] = field(default_factory=list)
+    numeric_parser: bool = False
+    llm_extraction: bool = False
+    field_description: str | None = None
 
 
 class StateMachine:
@@ -72,8 +75,14 @@ class StateMachine:
     def decision_message(self, template_id: str) -> str:
         return self.decisions[template_id]
 
-    def submit(self, session: SessionState, raw_value: str) -> None:
+    def submit(self, session: SessionState, raw_value: str, raw_transcript: str | None = None) -> None:
         """Validate raw_value for the pending field and stage it for confirmation.
+
+        raw_value is what gets parsed. raw_transcript, if given, is what the
+        confirmation card displays as "what you entered" — they differ when raw_value
+        has already been resolved by llm/extraction.py (e.g. "twenty five" -> "25");
+        without it the card would confusingly echo back the resolved number instead
+        of what the user actually said. Defaults to raw_value when not given.
 
         Never writes to session.collected — see confirm(). A validation failure that
         the field marks on_validation_fail (e.g. out-of-range age) still exits
@@ -96,7 +105,8 @@ class StateMachine:
                 return
             raise InputError(violation)
 
-        confirmation.propose(session, field_name=spec.name, raw_value=raw_value, extracted_value=value)
+        displayed_value = raw_value if raw_transcript is None else raw_transcript
+        confirmation.propose(session, field_name=spec.name, raw_value=displayed_value, extracted_value=value)
 
     def confirm(self, session: SessionState, value: Any = None) -> None:
         """Commit the pending candidate — value if the user edited it in the

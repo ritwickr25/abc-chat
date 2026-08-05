@@ -3,7 +3,7 @@
 Every dependency added to this project must appear here with its license, checked
 against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 
-## In use (Phase 1-2)
+## In use (Phase 1-4)
 
 | Component | License | Purpose |
 |---|---|---|
@@ -11,9 +11,11 @@ against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 | [PyYAML](https://github.com/yaml/pyyaml) | MIT | Loads `config/flow.yaml`, `config/templates.yaml`, `config/settings.yaml` |
 | [pytest](https://github.com/pytest-dev/pytest) | MIT | Test runner |
 | [FastAPI](https://github.com/tiangolo/fastapi) | MIT | `stubs/dummy_model_api.py` |
-| [Pydantic](https://github.com/pydantic/pydantic) | MIT | Request/response schema for the dummy model API |
+| [Pydantic](https://github.com/pydantic/pydantic) | MIT | Request/response schema for the dummy model API and `src/llm/extraction.py` |
 | [Uvicorn](https://github.com/encode/uvicorn) | BSD-3-Clause | ASGI server for FastAPI (dev/test only, plus Streamlit's own server) |
-| [Requests](https://github.com/psf/requests) | Apache 2.0 | `src/decision/client.py` calls the model service |
+| [Requests](https://github.com/psf/requests) | Apache 2.0 | `src/decision/client.py` calls the model service; `src/llm/client.py` calls Ollama |
+| [Ollama](https://github.com/ollama/ollama) | MIT | Local LLM serving, called via its REST API from `src/llm/client.py` |
+| [Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) (Q4_K_M) | Apache 2.0 | Extraction (`src/llm/extraction.py`) and clarification phrasing (`src/llm/phrasing.py`) |
 
 ## Reserved for later phases (per BUILD_SPEC.md §12, not yet added)
 
@@ -21,11 +23,9 @@ against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 |---|---|---|
 | faster-whisper / CTranslate2 | MIT | Phase 5 |
 | Silero VAD | MIT | Phase 5 |
-| rapidfuzz | MIT | Phase 4/5 |
-| word2number | MIT | Phase 4/5 |
+| rapidfuzz | MIT | Phase 5 (categorical fields are still selectbox-only through Phase 4; fuzzy matching only matters once free-text/voice transcripts need it) |
+| word2number | MIT | Phase 5 (Phase 4's numeric parser is a small hand-rolled digit/English-number-word matcher — Indian numeral forms like lakh/crore need the real library) |
 | Piper TTS | MIT | Phase 5 (optional) |
-| Ollama | MIT | Phase 4 |
-| Qwen2.5-7B-Instruct | Apache 2.0 | Phase 4 |
 
 ## Banned — do not add
 

@@ -38,4 +38,5 @@ Read BUILD_SPEC.md before making changes. It is the source of truth.
 - Phase 1 (skeleton flow, text only, no LLM, no model) — complete
 - Phase 2 (dummy model wired end to end) — complete
 - Phase 3 (confirmation gate, text only) — complete
-- Phase 4 onward — not started
+- Phase 4 (LLM interaction layer, Ollama + Qwen2.5-7B-Instruct Q4_K_M) — complete
+- Phase 5 onward — not started
