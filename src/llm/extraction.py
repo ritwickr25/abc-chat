@@ -8,6 +8,7 @@ from string import Template
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
+from rapidfuzz import fuzz, process
 
 from llm.client import EXTRACTION_PARAMS, OllamaError, generate
 
@@ -122,3 +123,30 @@ def extract_numeric(
         return ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
 
     return extract_via_llm(field_description, raw_text, model=model)
+
+
+DEFAULT_FUZZY_MATCH_THRESHOLD = 70
+
+
+def extract_categorical(
+    raw_text: str,
+    allowed: list[str],
+    *,
+    threshold: int = DEFAULT_FUZZY_MATCH_THRESHOLD,
+) -> ExtractionOutcome:
+    """Fuzzy-match free text against a field's allowed value list.
+
+    Deterministic, no LLM involved — BUILD_SPEC.md §5.4 recommends this over asking
+    the LLM to classify a mangled transcript, and §8.2 prefers deterministic parsing
+    wherever the field type permits it: no LLM call means no attack surface.
+    """
+    raw_text = raw_text.strip()
+    if not raw_text or not allowed:
+        return ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
+
+    match = process.extractOne(raw_text.upper(), allowed, scorer=fuzz.WRatio)
+    if match is None or match[1] < threshold:
+        return ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
+
+    matched_value, _score, _index = match
+    return ExtractionOutcome(value=matched_value, needs_clarification=False, llm_called=False)

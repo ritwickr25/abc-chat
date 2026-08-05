@@ -23,6 +23,7 @@ fields:
     allowed: [SAL, SEP, STU, AGR, PEN, NONEARNMEM, NREGI, NPP]
     pii: false
     voice_enabled: true
+    fuzzy_match: true            # rapidfuzz against allowed, no LLM (BUILD_SPEC.md §5.4)
     branches:
       - if: {equals: STU}
         goto: var4_pincode   # students skip the salary question
@@ -50,3 +51,4 @@ fields:
     allowed: [NTORQ, RAIDER, RONIN, APACHE, ZEST, JUPITER, RADEON, SPORT]
     pii: false
     voice_enabled: true
+    fuzzy_match: true

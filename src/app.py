@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from decision.client import ModelServiceUnavailable, ModelValidationError, get_score
 from decision.rules import decide, load_settings
 from features.assembler import assemble_features
-from llm.extraction import extract_numeric
+from llm.extraction import extract_categorical, extract_numeric
 from llm.phrasing import clarify
 from orchestrator.session import new_session
 from orchestrator.state_machine import InputError, StateMachine
@@ -33,13 +33,13 @@ def get_settings() -> dict:
 def render_input(spec, key: str) -> str:
     """Render the widget for a field and return its value as a string.
 
-    Phase 1 is text-only: number/string fields are text inputs, categorical fields are
-    dropdowns. Everything is normalized to a string here — StateMachine._parse() owns
-    type conversion so voice-sourced values (Phase 5) go through the identical path.
+    Categorical fields are free text when fuzzy_match is set (resolved in
+    handle_submit via rapidfuzz) and a dropdown otherwise. Everything else is a
+    text input — StateMachine._parse() owns type conversion so voice-sourced values
+    (Phase 5) go through the identical path.
     """
-    if spec.type == "categorical":
-        choice = st.selectbox("Your answer", options=spec.allowed, key=key)
-        return choice
+    if spec.type == "categorical" and not spec.fuzzy_match:
+        return st.selectbox("Your answer", options=spec.allowed, key=key)
     return st.text_input("Your answer", key=key)
 
 
@@ -58,27 +58,39 @@ def render_confirmation_value(spec, candidate, key):
 
 
 def handle_submit(sm: StateMachine, session, spec, raw_value: str) -> None:
-    """Runs on the collecting step's Submit click. Numeric fields flagged for
-    extraction get resolved via the deterministic parser first, the LLM only as a
-    fallback, capped at two attempts before forcing the raw typed value straight
-    through — no third LLM call (BUILD_SPEC.md §7 Phase 4 acceptance criteria).
+    """Runs on the collecting step's Submit click. Numeric fields resolve via the
+    deterministic parser first, categorical fields via rapidfuzz against the allowed
+    list; the LLM is only a fallback for numeric fields when the parser can't
+    resolve the text. Capped at two attempts before forcing the raw typed value
+    straight through — no third LLM call (BUILD_SPEC.md §7 Phase 4 acceptance
+    criteria; fuzzy-match never calls the LLM at all, per §5.4/§8.2).
     """
-    uses_extraction = spec.type in ("integer", "numeric") and (spec.numeric_parser or spec.llm_extraction)
+    is_numeric_extraction = spec.type in ("integer", "numeric") and (spec.numeric_parser or spec.llm_extraction)
+    is_categorical_extraction = spec.type == "categorical" and spec.fuzzy_match
+    uses_extraction = is_numeric_extraction or is_categorical_extraction
 
     resolved_value = raw_value
     if uses_extraction:
         attempts = st.session_state.extraction_attempts.get(spec.name, 0)
         if attempts < 2:
             description = spec.field_description or spec.name
-            outcome = extract_numeric(raw_value, description, use_llm=spec.llm_extraction)
+            if is_numeric_extraction:
+                outcome = extract_numeric(raw_value, description, use_llm=spec.llm_extraction)
+            else:
+                outcome = extract_categorical(raw_value, spec.allowed)
+
             if outcome.value is None or outcome.needs_clarification:
                 st.session_state.extraction_attempts[spec.name] = attempts + 1
                 st.session_state.error = clarify(description, raw_value)
                 return
-            # extract_numeric always yields a float ("twenty five" -> 25.0); an
-            # integer field's strict int(raw) parse rejects "25.0", so format
-            # per the field's own type rather than str()-ing the float directly.
-            resolved_value = str(int(outcome.value)) if spec.type == "integer" else str(outcome.value)
+
+            if is_numeric_extraction:
+                # extract_numeric always yields a float ("twenty five" -> 25.0); an
+                # integer field's strict int(raw) parse rejects "25.0", so format
+                # per the field's own type rather than str()-ing the float directly.
+                resolved_value = str(int(outcome.value)) if spec.type == "integer" else str(outcome.value)
+            else:
+                resolved_value = outcome.value
         # else: two prior attempts exhausted — fall through with the raw typed value,
         # no further extraction/LLM call (the plain widget becomes the fallback).
 
@@ -88,6 +100,32 @@ def handle_submit(sm: StateMachine, session, spec, raw_value: str) -> None:
         st.session_state.error = None
     except InputError as exc:
         st.session_state.error = str(exc)
+
+
+def handle_confirm(sm: StateMachine, session, edited_value) -> None:
+    """Runs on the confirmation card's Confirm click. Records the turn in the
+    conversation history before committing — the question text is only available
+    while the field is still pending."""
+    question = sm.current_question(session)
+    try:
+        sm.confirm(session, edited_value)
+        st.session_state.error = None
+        st.session_state.history.append({"question": question, "answer": str(edited_value)})
+    except InputError as exc:
+        st.session_state.error = str(exc)
+
+
+def handle_redo(sm: StateMachine, session) -> None:
+    sm.redo(session)
+    st.session_state.error = None
+
+
+def render_history() -> None:
+    for turn in st.session_state.history:
+        with st.chat_message("assistant"):
+            st.write(turn["question"])
+        with st.chat_message("user"):
+            st.write(turn["answer"])
 
 
 def main() -> None:
@@ -103,12 +141,16 @@ def main() -> None:
         st.session_state.error = None
     if "extraction_attempts" not in st.session_state:
         st.session_state.extraction_attempts = {}
+    if "history" not in st.session_state:
+        st.session_state.history = []
 
     session = st.session_state.session
+    render_history()
 
     if session.status == "collecting":
         spec = sm.field_spec(session.pending_field)
-        st.write(sm.current_question(session))
+        with st.chat_message("assistant"):
+            st.write(sm.current_question(session))
 
         if st.session_state.error:
             st.error(st.session_state.error)
@@ -124,8 +166,10 @@ def main() -> None:
         candidate = session.pending_candidate
         spec = sm.field_spec(candidate.field_name)
 
-        st.write(sm.current_question(session))
-        st.caption(f"You entered: {candidate.raw_transcript}")
+        with st.chat_message("assistant"):
+            st.write(sm.current_question(session))
+        with st.chat_message("user"):
+            st.write(candidate.raw_transcript)
 
         if st.session_state.error:
             st.error(st.session_state.error)
@@ -136,20 +180,16 @@ def main() -> None:
         confirm_col, redo_col = st.columns(2)
         with confirm_col:
             if st.button("Confirm", key=f"confirm_btn_{session.turn_index}"):
-                try:
-                    sm.confirm(session, edited_value)
-                    st.session_state.error = None
-                except InputError as exc:
-                    st.session_state.error = str(exc)
+                handle_confirm(sm, session, edited_value)
                 st.rerun()
         with redo_col:
             if st.button("Redo", key=f"redo_btn_{session.turn_index}"):
-                sm.redo(session)
-                st.session_state.error = None
+                handle_redo(sm, session)
                 st.rerun()
 
     elif session.status == "exited":
-        st.warning(sm.exit_message(session))
+        with st.chat_message("assistant"):
+            st.warning(sm.exit_message(session))
         st.caption(f"Exit reason: {session.exit_reason}")
 
     elif session.status == "scoring":
@@ -182,10 +222,11 @@ def main() -> None:
     elif session.status == "complete":
         decision = st.session_state.decision
         message = sm.decision_message(decision.template_id)
-        if decision.label == "APPROVED":
-            st.success(message)
-        else:
-            st.info(message)
+        with st.chat_message("assistant"):
+            if decision.label == "APPROVED":
+                st.success(message)
+            else:
+                st.info(message)
         st.caption(f"Decision: {decision.label}")
         st.json(session.collected)
         print(session.collected, flush=True)  # noqa: T201 -- Phase 1 acceptance criterion

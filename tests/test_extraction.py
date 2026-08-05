@@ -8,7 +8,13 @@ import requests
 
 import app
 from llm.client import DEFAULT_BASE_URL, OllamaError
-from llm.extraction import ExtractionOutcome, extract_numeric, extract_via_llm, parse_numeric_words
+from llm.extraction import (
+    ExtractionOutcome,
+    extract_categorical,
+    extract_numeric,
+    extract_via_llm,
+    parse_numeric_words,
+)
 from orchestrator.session import new_session
 from orchestrator.state_machine import StateMachine
 
@@ -56,6 +62,70 @@ def test_numeric_parser_success_never_calls_the_llm(monkeypatch):
 def test_parse_numeric_words_returns_none_for_non_numeric_text():
     assert parse_numeric_words("why do you need this") is None
     assert parse_numeric_words("") is None
+
+
+# --- Categorical fuzzy matching: deterministic, never calls the LLM -----------------
+
+VEHICLE_MAKES = ["NTORQ", "RAIDER", "RONIN", "APACHE", "ZEST", "JUPITER", "RADEON", "SPORT"]
+EMPLOYMENT_TYPES = ["SAL", "SEP", "STU", "AGR", "PEN", "NONEARNMEM", "NREGI", "NPP"]
+
+
+def test_extract_categorical_exact_match_never_calls_llm(monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("extract_categorical must never call the LLM")
+
+    monkeypatch.setattr("llm.extraction.generate", fail_if_called)
+
+    outcome = extract_categorical("SAL", EMPLOYMENT_TYPES)
+
+    assert outcome.value == "SAL"
+    assert outcome.needs_clarification is False
+    assert outcome.llm_called is False
+
+
+def test_extract_categorical_is_case_insensitive():
+    outcome = extract_categorical("sal", EMPLOYMENT_TYPES)
+    assert outcome.value == "SAL"
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected"),
+    [
+        ("salaried", "SAL"),
+        ("student", "STU"),
+        ("self employed", "SEP"),
+    ],
+)
+def test_extract_categorical_matches_descriptive_phrasing(raw_text: str, expected: str):
+    outcome = extract_categorical(raw_text, EMPLOYMENT_TYPES)
+    assert outcome.value == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected"),
+    [
+        # BUILD_SPEC.md §10.1 "transcription-style errors" fixtures — plausible typos
+        # too, not just STT artifacts.
+        ("apachi", "APACHE"),
+        ("in torque", "NTORQ"),
+        ("jupiter", "JUPITER"),
+    ],
+)
+def test_extract_categorical_tolerates_transcription_style_errors(raw_text: str, expected: str):
+    outcome = extract_categorical(raw_text, VEHICLE_MAKES)
+    assert outcome.value == expected
+
+
+def test_extract_categorical_no_good_match_needs_clarification():
+    outcome = extract_categorical("xyzzy qwerty", EMPLOYMENT_TYPES)
+    assert outcome.value is None
+    assert outcome.needs_clarification is True
+    assert outcome.llm_called is False
+
+
+def test_extract_categorical_empty_text_needs_clarification():
+    outcome = extract_categorical("", EMPLOYMENT_TYPES)
+    assert outcome.needs_clarification is True
 
 
 # --- LLM fallback: malformed/unreachable never crashes -------------------------------
@@ -208,6 +278,101 @@ def test_handle_submit_integer_field_end_to_end_with_real_parser(sm: StateMachin
     assert session.status == "awaiting_confirmation"
     assert session.pending_candidate.extracted_value == 25
     assert isinstance(session.pending_candidate.extracted_value, int)
+
+
+def test_handle_submit_categorical_field_end_to_end_with_fuzzy_match(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    sm.submit(session, "25")
+    sm.confirm(session)  # advance to var2_employment_type
+    spec = sm.field_spec("var2_employment_type")
+
+    monkeypatch.setattr(
+        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
+    )
+
+    app.handle_submit(sm, session, spec, "salaried")
+
+    assert app.st.session_state.error is None
+    assert session.status == "awaiting_confirmation"
+    assert session.pending_candidate.extracted_value == "SAL"
+    assert session.pending_candidate.raw_transcript == "salaried"  # original text preserved
+
+
+def test_two_failed_categorical_extractions_force_fallback_with_no_third_llm_call(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    sm.submit(session, "25")
+    sm.confirm(session)
+    spec = sm.field_spec("var2_employment_type")
+
+    call_count = 0
+
+    def fake_extract_categorical(raw_text, allowed, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
+
+    monkeypatch.setattr(app, "extract_categorical", fake_extract_categorical)
+    monkeypatch.setattr(app, "clarify", lambda *a, **k: "please clarify")
+    monkeypatch.setattr(
+        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
+    )
+
+    app.handle_submit(sm, session, spec, "gibberish")
+    assert call_count == 1
+    app.handle_submit(sm, session, spec, "gibberish")
+    assert call_count == 2
+
+    # Third attempt: no further fuzzy-match call — raw text goes straight to
+    # sm.submit(), which rejects it via the allowed-list check (deterministic
+    # widget fallback), same pattern as the numeric two-attempt cap.
+    app.handle_submit(sm, session, spec, "gibberish")
+    assert call_count == 2
+    assert app.st.session_state.error
+
+
+def test_handle_confirm_appends_history_and_commits(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    sm.submit(session, "25")
+
+    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
+
+    app.handle_confirm(sm, session, 25)
+
+    assert session.collected["var3_age"] == 25
+    assert app.st.session_state.history == [{"question": "What is your age?", "answer": "25"}]
+
+
+def test_handle_confirm_with_invalid_edit_does_not_append_history(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    sm.submit(session, "25")
+    sm.confirm(session)
+    sm.submit(session, "SAL")
+
+    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
+
+    app.handle_confirm(sm, session, "RETIRED")  # not in the allowed list
+
+    assert app.st.session_state.error
+    assert app.st.session_state.history == []
+    assert session.status == "awaiting_confirmation"  # still pending, nothing committed
+
+
+def test_handle_redo_does_not_touch_history(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    sm.submit(session, "25")
+
+    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
+
+    app.handle_redo(sm, session)
+
+    assert app.st.session_state.history == []
+    assert session.status == "collecting"
+    assert session.pending_candidate is None
 
 
 # --- Live Ollama integration (skipped if not running locally) ------------------------

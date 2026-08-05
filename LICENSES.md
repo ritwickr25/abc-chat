@@ -3,7 +3,7 @@
 Every dependency added to this project must appear here with its license, checked
 against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 
-## In use (Phase 1-4)
+## In use (Phase 1-4, plus rapidfuzz pulled forward from Phase 5)
 
 | Component | License | Purpose |
 |---|---|---|
@@ -16,6 +16,7 @@ against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 | [Requests](https://github.com/psf/requests) | Apache 2.0 | `src/decision/client.py` calls the model service; `src/llm/client.py` calls Ollama |
 | [Ollama](https://github.com/ollama/ollama) | MIT | Local LLM serving, called via its REST API from `src/llm/client.py` |
 | [Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) (Q4_K_M) | Apache 2.0 | Extraction (`src/llm/extraction.py`) and clarification phrasing (`src/llm/phrasing.py`) |
+| [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz) | MIT | `extract_categorical()` in `src/llm/extraction.py` — fuzzy-matches free-typed categorical answers against `flow.yaml`'s `allowed` list, no LLM involved (BUILD_SPEC.md §5.4). Pulled forward from Phase 5 at user request so categorical fields could be free text instead of dropdown-only. |
 
 ## Reserved for later phases (per BUILD_SPEC.md §12, not yet added)
 
@@ -23,7 +24,6 @@ against the approved/banned lists in `BUILD_SPEC.md` §12 before it is added.
 |---|---|---|
 | faster-whisper / CTranslate2 | MIT | Phase 5 |
 | Silero VAD | MIT | Phase 5 |
-| rapidfuzz | MIT | Phase 5 (categorical fields are still selectbox-only through Phase 4; fuzzy matching only matters once free-text/voice transcripts need it) |
 | word2number | MIT | Phase 5 (Phase 4's numeric parser is a small hand-rolled digit/English-number-word matcher — Indian numeral forms like lakh/crore need the real library) |
 | Piper TTS | MIT | Phase 5 (optional) |
 

@@ -33,6 +33,7 @@ class FieldSpec:
     numeric_parser: bool = False
     llm_extraction: bool = False
     field_description: str | None = None
+    fuzzy_match: bool = False
 
 
 class StateMachine:
