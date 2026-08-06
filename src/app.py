@@ -12,8 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from decision.client import ModelServiceUnavailable, ModelValidationError, get_score
 from decision.rules import decide, load_settings
 from features.assembler import assemble_features
-from llm.extraction import extract_categorical, extract_numeric
-from llm.phrasing import clarify
+from llm.extraction import extract_categorical, extract_fields_via_llm, extract_numeric, parse_numeric_words
+from llm.phrasing import ask_for_fields, build_fallback_ask
+from orchestrator import confirmation
 from orchestrator.session import new_session
 from orchestrator.state_machine import InputError, StateMachine
 
@@ -30,19 +31,6 @@ def get_settings() -> dict:
     return load_settings(CONFIG_DIR / "settings.yaml")
 
 
-def render_input(spec, key: str) -> str:
-    """Render the widget for a field and return its value as a string.
-
-    Categorical fields are free text when fuzzy_match is set (resolved in
-    handle_submit via rapidfuzz) and a dropdown otherwise. Everything else is a
-    text input — StateMachine._parse() owns type conversion so voice-sourced values
-    (Phase 5) go through the identical path.
-    """
-    if spec.type == "categorical" and not spec.fuzzy_match:
-        return st.selectbox("Your answer", options=spec.allowed, key=key)
-    return st.text_input("Your answer", key=key)
-
-
 def render_confirmation_value(spec, candidate, key):
     """Editable, correctly-typed widget for the confirmation card, pre-filled with
     the candidate's extracted value. Whatever this returns is what gets committed —
@@ -57,75 +45,130 @@ def render_confirmation_value(spec, candidate, key):
     return st.text_input("Edit if needed", value=str(candidate.extracted_value), key=key)
 
 
-def handle_submit(sm: StateMachine, session, spec, raw_value: str) -> None:
-    """Runs on the collecting step's Submit click. Numeric fields resolve via the
-    deterministic parser first, categorical fields via rapidfuzz against the allowed
-    list; the LLM is only a fallback for numeric fields when the parser can't
-    resolve the text. Capped at two attempts before forcing the raw typed value
-    straight through — no third LLM call (BUILD_SPEC.md §7 Phase 4 acceptance
-    criteria; fuzzy-match never calls the LLM at all, per §5.4/§8.2).
+def _resolve_extracted_value(spec, raw_span: str, original_message: str) -> str | None:
+    """Runs one field's raw span (as routed by extract_fields_via_llm) through the
+    same deterministic resolver used by that field type — numeric parser/LLM
+    fallback for numbers, rapidfuzz for categoricals — exactly mirroring how a
+    single typed answer would have been resolved. Fields with neither flag (e.g.
+    pincode) pass through unresolved; StateMachine.resolve_field()'s own parsing
+    and validation catches anything not actually valid.
+
+    Returns None if resolution fails outright (caller should treat the field as
+    still unanswered, not stage a bad candidate).
     """
-    is_numeric_extraction = spec.type in ("integer", "numeric") and (spec.numeric_parser or spec.llm_extraction)
-    is_categorical_extraction = spec.type == "categorical" and spec.fuzzy_match
-    uses_extraction = is_numeric_extraction or is_categorical_extraction
+    if spec.type in ("integer", "numeric") and (spec.numeric_parser or spec.llm_extraction):
+        # Hallucination guard: the extraction_multi_v1 prompt says "never invent a
+        # value", but a 7B quantized model doesn't always obey that on a short or
+        # ambiguous message (e.g. "No" has no numeric content at all, yet the model
+        # can still return a plausible-looking age). extract_numeric() on the
+        # LLM-claimed span can't catch this — the span is well-formed, just
+        # fabricated. Requiring the *original message* to contain some numeral
+        # closes that gap without needing the exact digits to line up (a
+        # multi-number message still needs the LLM's routing to say which number
+        # belongs to which field).
+        if parse_numeric_words(original_message) is None:
+            return None
 
-    resolved_value = raw_value
-    if uses_extraction:
-        attempts = st.session_state.extraction_attempts.get(spec.name, 0)
-        if attempts < 2:
-            description = spec.field_description or spec.name
-            if is_numeric_extraction:
-                outcome = extract_numeric(raw_value, description, use_llm=spec.llm_extraction)
-            else:
-                outcome = extract_categorical(raw_value, spec.allowed)
+        description = spec.field_description or spec.name
+        outcome = extract_numeric(raw_span, description, use_llm=spec.llm_extraction)
+        if outcome.value is None or outcome.needs_clarification:
+            return None
+        # extract_numeric always yields a float ("twenty five" -> 25.0); an integer
+        # field's strict int(raw) parse rejects "25.0", so format per field type.
+        return str(int(outcome.value)) if spec.type == "integer" else str(outcome.value)
 
-            if outcome.value is None or outcome.needs_clarification:
-                st.session_state.extraction_attempts[spec.name] = attempts + 1
-                st.session_state.error = clarify(description, raw_value)
-                return
+    if spec.type == "categorical" and spec.fuzzy_match:
+        # No equivalent gate needed here: extract_categorical() already requires a
+        # genuine fuzzy match against a small fixed vocabulary (score >= threshold),
+        # which is a much narrower target for a hallucinated value to hit than "any
+        # digit string" is for numeric fields.
+        outcome = extract_categorical(raw_span, spec.allowed)
+        if outcome.value is None or outcome.needs_clarification:
+            return None
+        return outcome.value
 
-            if is_numeric_extraction:
-                # extract_numeric always yields a float ("twenty five" -> 25.0); an
-                # integer field's strict int(raw) parse rejects "25.0", so format
-                # per the field's own type rather than str()-ing the float directly.
-                resolved_value = str(int(outcome.value)) if spec.type == "integer" else str(outcome.value)
-            else:
-                resolved_value = outcome.value
-        # else: two prior attempts exhausted — fall through with the raw typed value,
-        # no further extraction/LLM call (the plain widget becomes the fallback).
-
-    try:
-        sm.submit(session, resolved_value, raw_transcript=raw_value)
-        st.session_state.extraction_attempts[spec.name] = 0
-        st.session_state.error = None
-    except InputError as exc:
-        st.session_state.error = str(exc)
+    return raw_span
 
 
-def handle_confirm(sm: StateMachine, session, edited_value) -> None:
-    """Runs on the confirmation card's Confirm click. Records the turn in the
-    conversation history before committing — the question text is only available
-    while the field is still pending."""
-    question = sm.current_question(session)
-    try:
-        sm.confirm(session, edited_value)
-        st.session_state.error = None
-        st.session_state.history.append({"question": question, "answer": str(edited_value)})
-    except InputError as exc:
-        st.session_state.error = str(exc)
+def _ask_for_remaining(sm: StateMachine, remaining: list) -> str:
+    """Builds both the safe fallback (fixed template questions) and the natural
+    LLM-smoothed ask for a list of still-missing fields."""
+    questions = [sm.questions[f.prompt_template] for f in remaining]
+    descriptions = [f.field_description or f.name for f in remaining]
+    fallback = build_fallback_ask(questions)
+    return ask_for_fields(descriptions, fallback)
 
 
-def handle_redo(sm: StateMachine, session) -> None:
-    sm.redo(session)
-    st.session_state.error = None
+def handle_chat_message(sm: StateMachine, session, user_message: str) -> None:
+    """Runs when the user sends a free-text chat message. Routes the message to
+    whichever still-missing fields it answers (LLM does routing only — final values
+    still go through the same deterministic parser/fuzzy-match as before), and
+    stages whatever resolved as a batch confirmation card. If a hard-exit field
+    (e.g. out-of-range age) turns up, the session ends immediately. If nothing
+    resolved, asks again for what's still missing.
+    """
+    st.session_state.history.append({"role": "user", "text": user_message})
+
+    remaining = sm.remaining_fields(session)
+    if not remaining:
+        return
+
+    field_descriptors = [(f.name, f.field_description or f.name, f.type, f.allowed) for f in remaining]
+    raw_extracted = extract_fields_via_llm(field_descriptors, user_message)
+
+    candidates = []
+    for field_name, raw_span in raw_extracted.items():
+        spec = sm.field_spec(field_name)
+        resolved = _resolve_extracted_value(spec, raw_span, user_message)
+        if resolved is None:
+            continue
+
+        candidate = sm.resolve_field(session, field_name, resolved, raw_transcript=raw_span)
+        if session.status == "exited":
+            st.session_state.history.append({"role": "assistant", "text": sm.exit_message(session)})
+            return
+        if candidate is not None:
+            candidates.append(candidate)
+
+    if candidates:
+        confirmation.propose_many(session, candidates)
+        st.session_state.history.append(
+            {"role": "assistant", "text": "Here's what I've got so far — take a look below:"}
+        )
+    else:
+        st.session_state.history.append({"role": "assistant", "text": _ask_for_remaining(sm, remaining)})
+
+
+def handle_chat_confirm(sm: StateMachine, session, edited_values: dict) -> None:
+    """Runs on the batch confirmation card's Confirm click. Re-validates every
+    (possibly edited) value before committing — an edit can turn a previously-valid
+    answer into an invalid or out-of-policy one, same reasoning as the single-field
+    flow's confirm()."""
+    sm.revalidate_many(session, edited_values)
+    if session.status == "exited":
+        st.session_state.history.append({"role": "assistant", "text": sm.exit_message(session)})
+        return
+
+    confirmation.commit_many(session, edited_values)
+    session.turn_index += 1
+
+    remaining = sm.remaining_fields(session)
+    if remaining:
+        session.status = "collecting"
+        st.session_state.history.append({"role": "assistant", "text": _ask_for_remaining(sm, remaining)})
+    else:
+        session.status = "scoring"
+
+
+def handle_chat_redo(sm: StateMachine, session) -> None:
+    confirmation.discard_many(session)
+    session.turn_index += 1  # fresh widget keys for whatever gets extracted next
 
 
 def render_history() -> None:
     for turn in st.session_state.history:
-        with st.chat_message("assistant"):
-            st.write(turn["question"])
-        with st.chat_message("user"):
-            st.write(turn["answer"])
+        with st.chat_message(turn["role"]):
+            st.write(turn["text"])
 
 
 def main() -> None:
@@ -136,55 +179,50 @@ def main() -> None:
 
     if "session" not in st.session_state:
         st.session_state.session = new_session(session_id=str(uuid.uuid4()))
-        sm.start(st.session_state.session)
     if "error" not in st.session_state:
         st.session_state.error = None
-    if "extraction_attempts" not in st.session_state:
-        st.session_state.extraction_attempts = {}
     if "history" not in st.session_state:
         st.session_state.history = []
+        greeting = _ask_for_remaining(sm, sm.remaining_fields(st.session_state.session))
+        st.session_state.history.append({"role": "assistant", "text": greeting})
 
     session = st.session_state.session
     render_history()
 
     if session.status == "collecting":
-        spec = sm.field_spec(session.pending_field)
-        with st.chat_message("assistant"):
-            st.write(sm.current_question(session))
-
-        if st.session_state.error:
-            st.error(st.session_state.error)
-
-        widget_key = f"input_{session.turn_index}_{spec.name}"
-        raw_value = render_input(spec, widget_key)
-
-        if st.button("Submit", key=f"submit_{session.turn_index}"):
-            handle_submit(sm, session, spec, raw_value)
+        user_message = st.chat_input("Type your message…")
+        if user_message:
+            handle_chat_message(sm, session, user_message)
             st.rerun()
 
     elif session.status == "awaiting_confirmation":
-        candidate = session.pending_candidate
-        spec = sm.field_spec(candidate.field_name)
-
         with st.chat_message("assistant"):
-            st.write(sm.current_question(session))
-        with st.chat_message("user"):
-            st.write(candidate.raw_transcript)
+            st.write("Here's what I've got — please check it over:")
+
+        edited_values = {}
+        for candidate in session.pending_candidates:
+            spec = sm.field_spec(candidate.field_name)
+            label = sm.questions.get(spec.prompt_template, spec.name)
+            st.caption(f"{label} — you said: “{candidate.raw_transcript}”")
+            key = f"confirm_{candidate.field_name}_{session.turn_index}"
+            edited_values[candidate.field_name] = render_confirmation_value(spec, candidate, key)
 
         if st.session_state.error:
             st.error(st.session_state.error)
 
-        edit_key = f"confirm_{session.turn_index}_{candidate.field_name}"
-        edited_value = render_confirmation_value(spec, candidate, edit_key)
-
         confirm_col, redo_col = st.columns(2)
         with confirm_col:
-            if st.button("Confirm", key=f"confirm_btn_{session.turn_index}"):
-                handle_confirm(sm, session, edited_value)
+            if st.button("Confirm", key=f"confirm_batch_{session.turn_index}"):
+                try:
+                    handle_chat_confirm(sm, session, edited_values)
+                    st.session_state.error = None
+                except InputError as exc:
+                    st.session_state.error = str(exc)
                 st.rerun()
         with redo_col:
-            if st.button("Redo", key=f"redo_btn_{session.turn_index}"):
-                handle_redo(sm, session)
+            if st.button("Redo", key=f"redo_batch_{session.turn_index}"):
+                handle_chat_redo(sm, session)
+                st.session_state.error = None
                 st.rerun()
 
     elif session.status == "exited":

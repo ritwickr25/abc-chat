@@ -47,3 +47,34 @@ def discard(session: SessionState) -> None:
         raise RuntimeError("no candidate awaiting confirmation to redo")
     session.pending_candidate = None
     session.status = "collecting"
+
+
+def propose_many(session: SessionState, candidates: list[Candidate]) -> None:
+    """Batch counterpart to propose() — stages several candidates extracted from one
+    natural-chat message at once. Never touches SessionState.collected."""
+    if not candidates:
+        raise ValueError("propose_many requires at least one candidate")
+    session.pending_candidates = candidates
+    session.status = "awaiting_confirmation"
+
+
+def commit_many(session: SessionState, values: dict[str, Any]) -> list[str]:
+    """Batch counterpart to commit() — the only other function permitted to write
+    SessionState.collected. values maps field_name -> the (possibly edited) value
+    for each pending candidate. Returns the committed field names."""
+    if not session.pending_candidates:
+        raise RuntimeError("no candidates awaiting confirmation")
+
+    for field_name, value in values.items():
+        session.collected[field_name] = value
+    committed = list(values.keys())
+    session.pending_candidates = []
+    return committed
+
+
+def discard_many(session: SessionState) -> None:
+    """Redo for the batch flow: drop all pending candidates, back to collecting."""
+    if not session.pending_candidates:
+        raise RuntimeError("no candidates awaiting confirmation to redo")
+    session.pending_candidates = []
+    session.status = "collecting"
