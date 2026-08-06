@@ -24,6 +24,7 @@ fields:
     pii: false
     voice_enabled: true
     fuzzy_match: true            # rapidfuzz against allowed, no LLM (BUILD_SPEC.md §5.4)
+    field_description: "employment type"
     branches:
       - if: {equals: STU}
         goto: var4_pincode   # students skip the salary question
@@ -44,6 +45,7 @@ fields:
     validation: {pattern: '^[0-9]{6}$'}
     pii: true
     voice_enabled: false   # 6-digit strings are unreliable via STT; type only
+    field_description: "6-digit pincode"
 
   - name: var12_vehicle_make
     prompt_template: ask_vehicle_make
@@ -52,3 +54,4 @@ fields:
     pii: false
     voice_enabled: true
     fuzzy_match: true
+    field_description: "the make of the vehicle being financed"

@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -151,10 +152,12 @@ def test_confirmation_commit_raises_without_a_pending_candidate():
 
 
 def test_state_machine_never_writes_collected_directly():
-    """Static check that confirmation.commit() is the only write path: state_machine.py
-    itself must never assign into session.collected."""
+    """Static check that confirmation.commit()/commit_many() are the only write
+    paths: state_machine.py itself must never assign into session.collected.
+    Reads (e.g. remaining_fields() checking what's already collected) are fine —
+    only assignment is checked."""
     source = STATE_MACHINE_SOURCE.read_text()
-    assert ".collected[" not in source
+    assert not re.search(r"\.collected\[[^\]]*\]\s*=(?!=)", source)
     assert ".collected.update" not in source
 
 
@@ -174,3 +177,66 @@ def test_full_flow_via_submit_confirm_reaches_scoring(sm: StateMachine):
         "var4_pincode": "560001",
         "var12_vehicle_make": "APACHE",
     }
+
+
+def test_propose_many_stages_multiple_candidates_without_touching_collected(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    candidates = [
+        sm.resolve_field(session, "var3_age", "25"),
+        sm.resolve_field(session, "var2_employment_type", "SAL"),
+    ]
+
+    confirmation.propose_many(session, candidates)
+
+    assert session.status == "awaiting_confirmation"
+    assert session.collected == {}
+    assert [c.field_name for c in session.pending_candidates] == ["var3_age", "var2_employment_type"]
+
+
+def test_propose_many_rejects_empty_list(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    with pytest.raises(ValueError):
+        confirmation.propose_many(session, [])
+
+
+def test_commit_many_writes_all_values_and_clears_batch(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    candidates = [
+        sm.resolve_field(session, "var3_age", "25"),
+        sm.resolve_field(session, "var2_employment_type", "SAL"),
+    ]
+    confirmation.propose_many(session, candidates)
+
+    committed = confirmation.commit_many(session, {"var3_age": 25, "var2_employment_type": "SAL"})
+
+    assert set(committed) == {"var3_age", "var2_employment_type"}
+    assert session.collected == {"var3_age": 25, "var2_employment_type": "SAL"}
+    assert session.pending_candidates == []
+
+
+def test_commit_many_raises_without_a_pending_batch(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    with pytest.raises(RuntimeError):
+        confirmation.commit_many(session, {"var3_age": 25})
+    assert session.collected == {}
+
+
+def test_discard_many_clears_batch_without_committing(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    candidates = [sm.resolve_field(session, "var3_age", "25")]
+    confirmation.propose_many(session, candidates)
+
+    confirmation.discard_many(session)
+
+    assert session.pending_candidates == []
+    assert session.status == "collecting"
+    assert session.collected == {}
+
+
+def test_discard_many_raises_without_a_pending_batch(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    with pytest.raises(RuntimeError):
+        confirmation.discard_many(session)

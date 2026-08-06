@@ -7,11 +7,7 @@ from typing import Any, Literal
 
 @dataclass
 class Candidate:
-    """A value awaiting confirmation before it can be written to SessionState.collected.
-
-    Not yet used in Phase 1 (no confirmation gate until Phase 3) but defined now since
-    SessionState references it per the BUILD_SPEC.md §4.1 interface contract.
-    """
+    """A value awaiting confirmation before it can be written to SessionState.collected."""
 
     field_name: str
     raw_transcript: str | None
@@ -28,6 +24,9 @@ class SessionState:
     collected: dict[str, Any] = field(default_factory=dict)
     pending_field: str | None = None
     pending_candidate: Candidate | None = None
+    # Batch counterpart to pending_candidate — the natural-chat flow can resolve
+    # several fields from one message at once (see confirmation.propose_many).
+    pending_candidates: list[Candidate] = field(default_factory=list)
     input_mode: Literal["voice", "text"] = "text"
     status: Literal[
         "collecting", "awaiting_confirmation", "scoring", "complete", "exited"

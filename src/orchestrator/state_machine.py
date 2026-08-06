@@ -8,7 +8,7 @@ from typing import Any
 import yaml
 
 from orchestrator import confirmation
-from orchestrator.session import SessionState
+from orchestrator.session import Candidate, SessionState
 
 
 class InputError(Exception):
@@ -147,6 +147,88 @@ class StateMachine:
 
     def redo(self, session: SessionState) -> None:
         confirmation.discard(session)
+
+    def remaining_fields(self, session: SessionState) -> list[FieldSpec]:
+        """Fields not yet in session.collected, excluding any a collected branching
+        field's chosen path skips (e.g. STU skips salary once employment_type is
+        known). Order-independent — used by the natural-chat flow where fields can
+        arrive in any order, unlike submit()/confirm()'s single pending_field."""
+        skipped: set[str] = set()
+        for spec in self.fields:
+            if spec.name not in session.collected:
+                continue
+            value = session.collected[spec.name]
+            for branch in spec.branches:
+                condition = branch["if"]
+                if "equals" in condition and value == condition["equals"]:
+                    goto = branch["goto"]
+                    cur_idx = self.fields.index(spec)
+                    goto_idx = next(i for i, f in enumerate(self.fields) if f.name == goto)
+                    for skipped_field in self.fields[cur_idx + 1 : goto_idx]:
+                        skipped.add(skipped_field.name)
+        return [f for f in self.fields if f.name not in session.collected and f.name not in skipped]
+
+    def resolve_field(
+        self,
+        session: SessionState,
+        field_name: str,
+        raw_value: str,
+        raw_transcript: str | None = None,
+    ) -> Candidate | None:
+        """Validate raw_value for field_name — which need not be session.pending_field
+        — and return a ready-to-confirm Candidate. Does not stage or write anything;
+        the caller (the natural-chat orchestrator) batches candidates from possibly
+        several fields extracted out of one message before showing anything.
+
+        Returns None if the value is invalid. If the field has on_validation_fail
+        set, an invalid value exits the session immediately (matching submit()'s
+        behaviour) — callers must check session.status after calling this. If not,
+        an invalid value is just left unresolved for this field (the caller will ask
+        again) rather than raising, since one bad field in a multi-field message
+        shouldn't block the others.
+        """
+        spec = self._field_by_name[field_name]
+        try:
+            value = self._parse(spec, raw_value)
+        except InputError:
+            return None
+
+        violation = self._check_value(spec, value)
+        if violation is not None:
+            if spec.on_validation_fail:
+                session.status = "exited"
+                session.exit_reason = spec.on_validation_fail
+            return None
+
+        displayed = raw_value if raw_transcript is None else raw_transcript
+        return Candidate(
+            field_name=field_name,
+            raw_transcript=displayed,
+            extracted_value=value,
+            confidence=1.0,
+            route="prefilled",
+            attempt=1,
+        )
+
+    def revalidate_many(self, session: SessionState, values: dict[str, Any]) -> None:
+        """Re-validate a batch of (possibly user-edited) values before commit_many()
+        writes them — mirrors confirm()'s single-field re-validation so an edit on
+        the batch confirmation card can't smuggle an invalid or out-of-policy value
+        past what resolve_field() already checked once.
+
+        Raises InputError on the first soft violation (caller should keep the batch
+        on screen with the error shown). A hard (on_validation_fail) violation exits
+        the session immediately instead, same as elsewhere.
+        """
+        for field_name, value in values.items():
+            spec = self._field_by_name[field_name]
+            violation = self._check_value(spec, value)
+            if violation is not None:
+                if spec.on_validation_fail:
+                    session.status = "exited"
+                    session.exit_reason = spec.on_validation_fail
+                    return
+                raise InputError(f"{field_name}: {violation}")
 
     def _parse(self, spec: FieldSpec, raw: str) -> Any:
         """Type conversion only. Constraint checking (range, allowed values, pattern)

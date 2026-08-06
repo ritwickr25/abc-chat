@@ -16,6 +16,7 @@ PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 DEFAULT_MODEL = "qwen2.5:7b-instruct-q4_K_M"
 
 _EXTRACTION_PROMPT = Template((PROMPTS_DIR / "extraction_v1.txt").read_text())
+_MULTI_EXTRACTION_PROMPT = Template((PROMPTS_DIR / "extraction_multi_v2.txt").read_text())
 
 _ONES = {
     "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
@@ -32,6 +33,10 @@ _TENS = {
 class ExtractionSchema(BaseModel):
     value: Any = None
     needs_clarification: bool = False
+
+
+class MultiExtractionSchema(BaseModel):
+    values: dict[str, Any] = {}
 
 
 @dataclass
@@ -150,3 +155,52 @@ def extract_categorical(
 
     matched_value, _score, _index = match
     return ExtractionOutcome(value=matched_value, needs_clarification=False, llm_called=False)
+
+
+def _field_prompt_line(name: str, description: str, field_type: str, allowed: list[str] | None) -> str:
+    if field_type == "categorical" and allowed:
+        return f"- {name}: {description} (one of: {', '.join(allowed)}, or describe it naturally)"
+    if field_type in ("integer", "numeric"):
+        return f"- {name}: {description} (a number)"
+    return f"- {name}: {description}"
+
+
+def extract_fields_via_llm(
+    fields: list[tuple[str, str, str, list[str] | None]],
+    raw_text: str,
+    *,
+    model: str = DEFAULT_MODEL,
+) -> dict[str, str]:
+    """Given (name, description, type, allowed) tuples for the fields still missing,
+    identify which of them raw_text answers. Returns {field_name: raw_span} for
+    whatever it found — this is routing/segmentation only, not final value
+    resolution. Callers must still run each returned span through the same
+    deterministic resolvers (extract_numeric/extract_categorical) used for the
+    single-field flow before trusting it.
+
+    Never raises: an unreachable Ollama, malformed JSON, or a response naming
+    fields outside the requested list all just resolve nothing — the caller
+    re-asks, same fail-safe pattern as extract_via_llm.
+    """
+    if not fields:
+        return {}
+
+    field_list = "\n".join(_field_prompt_line(*f) for f in fields)
+    prompt = _MULTI_EXTRACTION_PROMPT.substitute(field_list=field_list, transcript=raw_text)
+
+    try:
+        raw_response = generate(prompt, model=model, params=EXTRACTION_PARAMS)
+    except OllamaError:
+        return {}
+
+    try:
+        parsed = MultiExtractionSchema.model_validate(json.loads(raw_response))
+    except (json.JSONDecodeError, ValidationError):
+        return {}
+
+    valid_names = {f[0] for f in fields}
+    return {
+        name: str(value)
+        for name, value in parsed.values.items()
+        if name in valid_names and value is not None
+    }

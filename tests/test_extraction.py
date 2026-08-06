@@ -11,12 +11,14 @@ from llm.client import DEFAULT_BASE_URL, OllamaError
 from llm.extraction import (
     ExtractionOutcome,
     extract_categorical,
+    extract_fields_via_llm,
     extract_numeric,
     extract_via_llm,
     parse_numeric_words,
 )
+from orchestrator import confirmation
 from orchestrator.session import new_session
-from orchestrator.state_machine import StateMachine
+from orchestrator.state_machine import InputError, StateMachine
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
@@ -181,12 +183,12 @@ def test_unreachable_ollama_never_crashes(monkeypatch):
     assert outcome.llm_called is True
 
 
-# --- Two-attempt cap in app.handle_submit: no third LLM call -------------------------
+# --- Chat orchestration: handle_chat_message / handle_chat_confirm / handle_chat_redo -
 
 
 class _FakeSessionState(dict):
     """Minimal stand-in for st.session_state: supports the attribute-and-item access
-    pattern handle_submit() uses, without needing a running Streamlit app."""
+    pattern the chat handlers use, without needing a running Streamlit app."""
 
     def __getattr__(self, name):
         try:
@@ -198,181 +200,256 @@ class _FakeSessionState(dict):
         self[name] = value
 
 
-def test_two_failed_extractions_force_fallback_with_no_third_llm_call(sm: StateMachine, monkeypatch):
+def _fake_st(**extra):
+    return SimpleNamespace(session_state=_FakeSessionState(history=[], error=None, **extra))
+
+
+def test_handle_chat_message_extracts_multiple_fields_and_stages_batch(sm: StateMachine, monkeypatch):
     session = new_session(session_id="test-session")
-    sm.start(session)
-    spec = sm.field_spec("var3_age")
-
-    call_count = 0
-
-    def fake_extract_numeric(raw_text, description, *, use_llm, model=None):
-        nonlocal call_count
-        call_count += 1
-        return ExtractionOutcome(value=None, needs_clarification=True, llm_called=use_llm)
-
-    monkeypatch.setattr(app, "extract_numeric", fake_extract_numeric)
-    monkeypatch.setattr(app, "clarify", lambda *a, **k: "please clarify")
-    monkeypatch.setattr(
-        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
-    )
-
-    app.handle_submit(sm, session, spec, "idk")
-    assert call_count == 1
-    assert app.st.session_state.extraction_attempts["var3_age"] == 1
-    assert session.status == "collecting"
-
-    app.handle_submit(sm, session, spec, "idk")
-    assert call_count == 2
-    assert app.st.session_state.extraction_attempts["var3_age"] == 2
-
-    # Third attempt: extraction must not run again — raw text goes straight to
-    # sm.submit(), which fails its own strict int() parse (the "deterministic
-    # widget" fallback) rather than triggering a third LLM call.
-    app.handle_submit(sm, session, spec, "idk")
-    assert call_count == 2
-    assert app.st.session_state.error  # InputError from strict parsing, not a clarification
-
-
-def test_successful_extraction_resets_the_attempt_counter(sm: StateMachine, monkeypatch):
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    spec = sm.field_spec("var3_age")
 
     monkeypatch.setattr(
-        app, "extract_numeric", lambda *a, **k: ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
+        app,
+        "extract_fields_via_llm",
+        lambda fields, text: {"var3_age": "25", "var2_employment_type": "salaried"},
     )
-    monkeypatch.setattr(app, "clarify", lambda *a, **k: "please clarify")
-    monkeypatch.setattr(
-        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
-    )
+    monkeypatch.setattr(app, "st", _fake_st())
 
-    app.handle_submit(sm, session, spec, "idk")
-    assert app.st.session_state.extraction_attempts["var3_age"] == 1
+    app.handle_chat_message(sm, session, "I'm 25 and salaried")
 
-    monkeypatch.setattr(
-        app, "extract_numeric", lambda *a, **k: ExtractionOutcome(value=25, needs_clarification=False, llm_called=False)
-    )
-    app.handle_submit(sm, session, spec, "twenty five")
-
-    assert app.st.session_state.extraction_attempts["var3_age"] == 0
-    assert session.pending_candidate.extracted_value == 25
-    assert session.pending_candidate.raw_transcript == "twenty five"  # original text, not "25.0"
-
-
-def test_handle_submit_integer_field_end_to_end_with_real_parser(sm: StateMachine, monkeypatch):
-    """Regression test: extract_numeric always returns a float, even for whole
-    numbers ("twenty five" -> 25.0). handle_submit must format that for the integer
-    field's strict parse rather than passing "25.0" straight through, which Python's
-    int() rejects — this exact bug was caught by a live browser walkthrough."""
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    spec = sm.field_spec("var3_age")
-
-    monkeypatch.setattr(
-        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
-    )
-
-    app.handle_submit(sm, session, spec, "twenty five")
-
-    assert app.st.session_state.error is None
     assert session.status == "awaiting_confirmation"
-    assert session.pending_candidate.extracted_value == 25
-    assert isinstance(session.pending_candidate.extracted_value, int)
+    assert {c.field_name: c.extracted_value for c in session.pending_candidates} == {
+        "var3_age": 25,
+        "var2_employment_type": "SAL",
+    }
+    assert app.st.session_state.history[0] == {"role": "user", "text": "I'm 25 and salaried"}
+    assert app.st.session_state.history[-1]["role"] == "assistant"
 
 
-def test_handle_submit_categorical_field_end_to_end_with_fuzzy_match(sm: StateMachine, monkeypatch):
+def test_handle_chat_message_no_extraction_asks_again(sm: StateMachine, monkeypatch):
     session = new_session(session_id="test-session")
-    sm.start(session)
-    sm.submit(session, "25")
-    sm.confirm(session)  # advance to var2_employment_type
-    spec = sm.field_spec("var2_employment_type")
 
-    monkeypatch.setattr(
-        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
-    )
+    monkeypatch.setattr(app, "extract_fields_via_llm", lambda fields, text: {})
+    monkeypatch.setattr(app, "ask_for_fields", lambda descriptions, fallback: fallback)
+    monkeypatch.setattr(app, "st", _fake_st())
 
-    app.handle_submit(sm, session, spec, "salaried")
+    app.handle_chat_message(sm, session, "I want a loan")
 
-    assert app.st.session_state.error is None
-    assert session.status == "awaiting_confirmation"
-    assert session.pending_candidate.extracted_value == "SAL"
-    assert session.pending_candidate.raw_transcript == "salaried"  # original text preserved
-
-
-def test_two_failed_categorical_extractions_force_fallback_with_no_third_llm_call(sm: StateMachine, monkeypatch):
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    sm.submit(session, "25")
-    sm.confirm(session)
-    spec = sm.field_spec("var2_employment_type")
-
-    call_count = 0
-
-    def fake_extract_categorical(raw_text, allowed, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        return ExtractionOutcome(value=None, needs_clarification=True, llm_called=False)
-
-    monkeypatch.setattr(app, "extract_categorical", fake_extract_categorical)
-    monkeypatch.setattr(app, "clarify", lambda *a, **k: "please clarify")
-    monkeypatch.setattr(
-        app, "st", SimpleNamespace(session_state=_FakeSessionState(extraction_attempts={}, error=None))
-    )
-
-    app.handle_submit(sm, session, spec, "gibberish")
-    assert call_count == 1
-    app.handle_submit(sm, session, spec, "gibberish")
-    assert call_count == 2
-
-    # Third attempt: no further fuzzy-match call — raw text goes straight to
-    # sm.submit(), which rejects it via the allowed-list check (deterministic
-    # widget fallback), same pattern as the numeric two-attempt cap.
-    app.handle_submit(sm, session, spec, "gibberish")
-    assert call_count == 2
-    assert app.st.session_state.error
-
-
-def test_handle_confirm_appends_history_and_commits(sm: StateMachine, monkeypatch):
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    sm.submit(session, "25")
-
-    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
-
-    app.handle_confirm(sm, session, 25)
-
-    assert session.collected["var3_age"] == 25
-    assert app.st.session_state.history == [{"question": "What is your age?", "answer": "25"}]
-
-
-def test_handle_confirm_with_invalid_edit_does_not_append_history(sm: StateMachine, monkeypatch):
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    sm.submit(session, "25")
-    sm.confirm(session)
-    sm.submit(session, "SAL")
-
-    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
-
-    app.handle_confirm(sm, session, "RETIRED")  # not in the allowed list
-
-    assert app.st.session_state.error
-    assert app.st.session_state.history == []
-    assert session.status == "awaiting_confirmation"  # still pending, nothing committed
-
-
-def test_handle_redo_does_not_touch_history(sm: StateMachine, monkeypatch):
-    session = new_session(session_id="test-session")
-    sm.start(session)
-    sm.submit(session, "25")
-
-    monkeypatch.setattr(app, "st", SimpleNamespace(session_state=_FakeSessionState(history=[], error=None)))
-
-    app.handle_redo(sm, session)
-
-    assert app.st.session_state.history == []
     assert session.status == "collecting"
-    assert session.pending_candidate is None
+    assert session.pending_candidates == []
+    assert app.st.session_state.history[-1]["role"] == "assistant"
+
+
+def test_handle_chat_message_hard_exit_mid_batch_stops_immediately(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+
+    monkeypatch.setattr(
+        app,
+        "extract_fields_via_llm",
+        lambda fields, text: {"var3_age": "15", "var2_employment_type": "salaried"},
+    )
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_message(sm, session, "I'm 15 and salaried")
+
+    assert session.status == "exited"
+    assert session.exit_reason == "exit_ineligible"
+    assert session.collected == {}
+    assert app.st.session_state.history[-1]["role"] == "assistant"
+
+
+def test_handle_chat_message_rejects_hallucinated_numeric_value(sm: StateMachine, monkeypatch):
+    """Regression test: a message with no numeric content at all ("No") must never
+    resolve a numeric field, even if extract_fields_via_llm hallucinates a
+    plausible-looking value for it — caught via a live browser walkthrough where
+    the model invented an age from the reply "No". extract_numeric() alone can't
+    catch this since the hallucinated span is well-formed; the fix is gating on
+    whether the *original message* contains any numeral at all."""
+    session = new_session(session_id="test-session")
+
+    monkeypatch.setattr(app, "extract_fields_via_llm", lambda fields, text: {"var3_age": "28"})
+    monkeypatch.setattr(app, "ask_for_fields", lambda descriptions, fallback: fallback)
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_message(sm, session, "No")
+
+    assert session.status == "collecting"
+    assert session.pending_candidates == []
+    assert session.collected == {}
+
+
+def test_handle_chat_message_accepts_numeric_value_when_message_has_a_number(sm: StateMachine, monkeypatch):
+    """Sanity check that the hallucination guard doesn't over-trigger: a message
+    that genuinely contains a number must still resolve normally."""
+    session = new_session(session_id="test-session")
+
+    monkeypatch.setattr(app, "extract_fields_via_llm", lambda fields, text: {"var3_age": "28"})
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_message(sm, session, "I'm 28 years old")
+
+    assert session.status == "awaiting_confirmation"
+    assert session.pending_candidates[0].extracted_value == 28
+
+
+def test_handle_chat_message_skips_fields_that_fail_resolution(sm: StateMachine, monkeypatch):
+    """One field resolves, one doesn't (fuzzy match too weak) — the batch still
+    stages whatever did resolve rather than discarding the whole message."""
+    session = new_session(session_id="test-session")
+
+    monkeypatch.setattr(
+        app,
+        "extract_fields_via_llm",
+        lambda fields, text: {"var3_age": "25", "var2_employment_type": "xyzzy qwerty"},
+    )
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_message(sm, session, "I'm 25, not sure about work")
+
+    assert session.status == "awaiting_confirmation"
+    assert [c.field_name for c in session.pending_candidates] == ["var3_age"]
+
+
+def test_handle_chat_confirm_commits_and_asks_for_remaining(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    candidates = [
+        sm.resolve_field(session, "var3_age", "25"),
+        sm.resolve_field(session, "var2_employment_type", "SAL"),
+    ]
+    confirmation.propose_many(session, candidates)
+
+    monkeypatch.setattr(app, "ask_for_fields", lambda descriptions, fallback: fallback)
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_confirm(sm, session, {"var3_age": 25, "var2_employment_type": "SAL"})
+
+    assert session.collected == {"var3_age": 25, "var2_employment_type": "SAL"}
+    assert session.status == "collecting"
+    assert session.pending_candidates == []
+    assert app.st.session_state.history[-1]["role"] == "assistant"
+
+
+def test_handle_chat_confirm_reaching_all_fields_moves_to_scoring(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    session.collected = {
+        "var3_age": 25,
+        "var2_employment_type": "SAL",
+        "var10_net_salary": 45000.0,
+        "var4_pincode": "560001",
+    }
+    candidate = sm.resolve_field(session, "var12_vehicle_make", "APACHE")
+    confirmation.propose_many(session, [candidate])
+
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_confirm(sm, session, {"var12_vehicle_make": "APACHE"})
+
+    assert session.status == "scoring"
+    assert session.collected["var12_vehicle_make"] == "APACHE"
+
+
+def test_handle_chat_confirm_raises_on_invalid_edit(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    candidate = sm.resolve_field(session, "var2_employment_type", "SAL")
+    confirmation.propose_many(session, [candidate])
+
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    with pytest.raises(InputError):
+        app.handle_chat_confirm(sm, session, {"var2_employment_type": "RETIRED"})
+
+    assert session.collected == {}
+    assert session.status == "awaiting_confirmation"  # batch untouched, nothing committed
+
+
+def test_handle_chat_confirm_hard_exit_on_edit(sm: StateMachine, monkeypatch):
+    session = new_session(session_id="test-session")
+    candidate = sm.resolve_field(session, "var3_age", "25")
+    confirmation.propose_many(session, [candidate])
+
+    monkeypatch.setattr(app, "st", _fake_st())
+
+    app.handle_chat_confirm(sm, session, {"var3_age": 15})
+
+    assert session.status == "exited"
+    assert session.exit_reason == "exit_ineligible"
+    assert session.collected == {}
+
+
+def test_handle_chat_redo_clears_batch_and_advances_turn_index(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    candidate = sm.resolve_field(session, "var3_age", "25")
+    confirmation.propose_many(session, [candidate])
+    starting_turn = session.turn_index
+
+    app.handle_chat_redo(sm, session)
+
+    assert session.pending_candidates == []
+    assert session.status == "collecting"
+    assert session.turn_index == starting_turn + 1
+
+
+# --- Multi-field extraction: routing only, real resolution still deterministic-first -
+
+AGE_FIELD = ("var3_age", "age in years", "integer", None)
+EMPLOYMENT_FIELD = ("var2_employment_type", "employment type", "categorical", EMPLOYMENT_TYPES)
+SALARY_FIELD = ("var10_net_salary", "monthly net salary in rupees", "numeric", None)
+PINCODE_FIELD = ("var4_pincode", "6-digit pincode", "string", None)
+
+
+def test_extract_fields_via_llm_returns_empty_dict_for_no_fields():
+    assert extract_fields_via_llm([], "I'm 25") == {}
+
+
+def test_extract_fields_via_llm_routes_multiple_fields(monkeypatch):
+    def fake_generate(prompt, model, params, **kwargs):
+        assert "var3_age" in prompt
+        assert "var2_employment_type" in prompt
+        return '{"values": {"var3_age": "25", "var2_employment_type": "salaried"}}'
+
+    monkeypatch.setattr("llm.extraction.generate", fake_generate)
+
+    result = extract_fields_via_llm([AGE_FIELD, EMPLOYMENT_FIELD], "I'm 25 and salaried")
+
+    assert result == {"var3_age": "25", "var2_employment_type": "salaried"}
+
+
+def test_extract_fields_via_llm_drops_null_and_unlisted_fields(monkeypatch):
+    monkeypatch.setattr(
+        "llm.extraction.generate",
+        lambda *a, **k: '{"values": {"var3_age": "25", "var10_net_salary": null, "var99_unknown": "x"}}',
+    )
+
+    result = extract_fields_via_llm([AGE_FIELD, SALARY_FIELD], "I'm 25")
+
+    assert result == {"var3_age": "25"}
+
+
+def test_extract_fields_via_llm_malformed_json_never_crashes(monkeypatch):
+    monkeypatch.setattr("llm.extraction.generate", lambda *a, **k: "not json {{{")
+
+    result = extract_fields_via_llm([AGE_FIELD], "I'm 25")
+
+    assert result == {}
+
+
+def test_extract_fields_via_llm_unreachable_ollama_never_crashes(monkeypatch):
+    def raise_ollama_error(*args, **kwargs):
+        raise OllamaError("connection refused")
+
+    monkeypatch.setattr("llm.extraction.generate", raise_ollama_error)
+
+    result = extract_fields_via_llm([AGE_FIELD], "I'm 25")
+
+    assert result == {}
+
+
+def test_extract_fields_via_llm_coerces_numeric_json_values_to_str(monkeypatch):
+    monkeypatch.setattr("llm.extraction.generate", lambda *a, **k: '{"values": {"var3_age": 25}}')
+
+    result = extract_fields_via_llm([AGE_FIELD], "I'm 25")
+
+    assert result == {"var3_age": "25"}
+    assert isinstance(result["var3_age"], str)
 
 
 # --- Live Ollama integration (skipped if not running locally) ------------------------

@@ -157,3 +157,104 @@ completion:
     sm.confirm(session)
     assert session.status == "scoring"
     assert session.collected["var99_new_field"] == "hello"
+
+
+def test_remaining_fields_starts_as_all_fields(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+
+    names = [f.name for f in sm.remaining_fields(session)]
+
+    assert names == ["var3_age", "var2_employment_type", "var10_net_salary", "var4_pincode", "var12_vehicle_make"]
+
+
+def test_remaining_fields_excludes_collected_and_branch_skipped(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    session.collected["var3_age"] = 20
+    session.collected["var2_employment_type"] = "STU"
+
+    names = [f.name for f in sm.remaining_fields(session)]
+
+    assert "var3_age" not in names
+    assert "var2_employment_type" not in names
+    assert "var10_net_salary" not in names  # skipped by the STU branch
+    assert names == ["var4_pincode", "var12_vehicle_make"]
+
+
+def test_remaining_fields_keeps_salary_until_employment_type_known(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+    session.collected["var3_age"] = 20
+
+    names = [f.name for f in sm.remaining_fields(session)]
+
+    assert "var10_net_salary" in names  # not yet known whether STU will skip it
+
+
+def test_resolve_field_out_of_order_returns_candidate_without_mutating_pending_field(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+
+    candidate = sm.resolve_field(session, "var10_net_salary", "45000")
+
+    assert candidate is not None
+    assert candidate.field_name == "var10_net_salary"
+    assert candidate.extracted_value == 45000.0
+    assert session.collected == {}  # resolve_field never writes collected
+    assert session.pending_field == "var3_age"  # untouched
+
+
+def test_resolve_field_invalid_value_returns_none_without_exiting(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+
+    candidate = sm.resolve_field(session, "var4_pincode", "not-six-digits")
+
+    assert candidate is None
+    assert session.status == "collecting"  # pincode has no on_validation_fail — no exit
+
+
+def test_resolve_field_out_of_range_age_exits_immediately(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.start(session)
+
+    candidate = sm.resolve_field(session, "var3_age", "15")
+
+    assert candidate is None
+    assert session.status == "exited"
+    assert session.exit_reason == "exit_ineligible"
+
+
+def test_resolve_field_uses_raw_transcript_for_display():
+    sm = StateMachine(
+        Path(__file__).resolve().parent.parent / "config" / "flow.yaml",
+        Path(__file__).resolve().parent.parent / "config" / "templates.yaml",
+    )
+    session = new_session(session_id="test-session")
+    sm.start(session)
+
+    candidate = sm.resolve_field(session, "var3_age", "25", raw_transcript="twenty five")
+
+    assert candidate.extracted_value == 25
+    assert candidate.raw_transcript == "twenty five"
+
+
+def test_revalidate_many_passes_for_valid_values(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.revalidate_many(session, {"var3_age": 25, "var2_employment_type": "SAL"})
+    # no exception, no status change
+    assert session.status == "collecting"
+
+
+def test_revalidate_many_raises_on_soft_violation(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    with pytest.raises(InputError):
+        sm.revalidate_many(session, {"var2_employment_type": "RETIRED"})
+
+
+def test_revalidate_many_exits_on_hard_violation(sm: StateMachine):
+    session = new_session(session_id="test-session")
+    sm.revalidate_many(session, {"var3_age": 15})
+    assert session.status == "exited"
+    assert session.exit_reason == "exit_ineligible"
